@@ -21,8 +21,11 @@ edge permutation/orientation). The solver works in coordinates:
   half turns of R/L/F/B, guided by the combined pruning tables
   (corner permutation, slice permutation) and (U/D edge permutation,
   slice permutation), built the same way at run time. Each G1 state
-  met is tried in one best-first pass; the best total found inside
-  the node budget is kept.
+  met is finished by iterative deepening over the phase-2 depth, so
+  the phase-2 length recorded for a state is the best that state can
+  give (a single best-first pass could leave 1–2 moves on the table);
+  states whose lower bound cannot beat the best total so far are
+  skipped without searching.
 
 The six face turns are the puzzle's definition in Kociemba's cubie
 numbering, the same numbering the kit's subject model uses for the
@@ -34,14 +37,18 @@ far below the 1 MiB limit.
 
 Work is budgeted by node count — never the clock — so two runs
 produce byte-identical output. The search stops early once a solution
-of 19 moves or fewer is in hand; unsolved cubes get a second pass
-with a larger fixed budget.
+of 18 moves or fewer is in hand; unsolved cubes get a second pass
+with a larger fixed budget. A third pass runs phase-1 depth 13 for
+the worst cubes only (a G1 state whose shortest phase-1 path is 13
+moves is invisible to a depth-12 search, yet the optimal solution's
+first G1 state can sit exactly there), capped by a global node
+budget so the run stays inside the wall clock.
 
 ## Practice result
 
-On the kit's practice set: **658,050 points** (house baseline
-585,405), average 19.9 moves over the 10 cubes, all 10 answered.
-Local run time about 6 seconds, far inside the 60-second wall budget.
+On the kit's practice set: **672,148 points** (house baseline
+585,405), average 19.6 moves over the 10 cubes, all 10 answered.
+Local run time about 13 seconds, inside the 60-second wall budget.
 
 ## Running it
 

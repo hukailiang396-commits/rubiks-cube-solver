@@ -471,6 +471,9 @@ let solveTarget = 19;
 let phase2Limit = 50000;
 let phase2Nodes = 0;
 let phase2Aborted = false;
+// Node budget for one G1 state's whole iterative-deepening ladder.
+let phase2AttemptLimit = 150000;
+let phase2AttemptNodes = 0;
 let foundLen1 = 0;
 let foundLen2 = 0;
 // Best solution found for the cube being solved, and its length.
@@ -550,8 +553,13 @@ function dfs2(cp: number, ep: number, sp: number, depth: number, maxDepth: numbe
 }
 
 // At a G1 state reached after `d1` phase-1 moves, try to finish the cube
-// in one best-first pass, within the depth that can still beat the best
-// total so far. On success, records the new best.
+// with the optimal phase-2 length for this state: iterative deepening
+// over the phase-2 depth, from the heuristic lower bound up to the depth
+// that can still beat the best total so far. The first depth that
+// succeeds is the best this state can give — a single best-first pass
+// (v1) could return a phase-2 up to ~2 moves longer than optimal, and
+// that slack is what v1 left on the table. States whose lower bound
+// already cannot beat the best total are skipped without searching.
 function tryPhase2(d1: number, lastFace: number): void {
   for (let i = 0; i < 8; i++) { W_CP[i] = SCR_CP[i]; W_CO[i] = SCR_CO[i]; }
   for (let i = 0; i < 12; i++) { W_EP[i] = SCR_EP[i]; W_EO[i] = SCR_EO[i]; }
@@ -560,17 +568,29 @@ function tryPhase2(d1: number, lastFace: number): void {
   const ud = [W_EP[0], W_EP[1], W_EP[2], W_EP[3], W_EP[4], W_EP[5], W_EP[6], W_EP[7]];
   const ep = permOf(ud, 8);
   const sp = permOf([W_EP[8] - 8, W_EP[9] - 8, W_EP[10] - 8, W_EP[11] - 8], 4);
+  const h2 = Math.max(csPrune[cp * 24 + sp], esPrune[ep * 24 + sp]);
+  if (d1 + h2 >= bestLen) return;
   const cap = Math.min(22 - d1, bestLen - d1 - 1);
-  if (cap < 0) return;
-  phase2Nodes = 0;
-  phase2Aborted = false;
-  foundLen2 = 0;
-  if (dfs2(cp, ep, sp, 0, cap, lastFace)) {
-    const moves: number[] = [];
-    for (let i = 0; i < d1; i++) moves.push(path1[i]);
-    for (let i = 0; i < foundLen2; i++) moves.push(P2_MOVES[path2[i]]);
-    bestMoves = moves;
-    bestLen = moves.length;
+  if (cap < h2) return;
+  phase2AttemptNodes = 0;
+  for (let maxD = h2; maxD <= cap; maxD++) {
+    if (aborted) return;
+    const remaining = phase2AttemptLimit - phase2AttemptNodes;
+    if (remaining <= 0) return;
+    phase2Nodes = 0;
+    phase2Aborted = false;
+    phase2Limit = remaining;
+    foundLen2 = 0;
+    if (dfs2(cp, ep, sp, 0, maxD, lastFace)) {
+      const moves: number[] = [];
+      for (let i = 0; i < d1; i++) moves.push(path1[i]);
+      for (let i = 0; i < foundLen2; i++) moves.push(P2_MOVES[path2[i]]);
+      bestMoves = moves;
+      bestLen = moves.length;
+      return;
+    }
+    phase2AttemptNodes += phase2Nodes;
+    if (phase2Aborted) return;
   }
 }
 
@@ -603,9 +623,16 @@ function dfs1(twist: number, flip: number, slice: number, depth: number, maxDept
 
 // Solve one cube. Returns move numbers, or null when the node budget
 // runs out before any solution up to 22 moves is found. Phase-1 depth
-// rises from its lower bound to 12; the search stops early once a
-// solution of `targetLen` moves or fewer is in hand.
-function solveCube(cp0: number[], co0: number[], ep0: number[], eo0: number[], budget: number, targetLen: number): number[] | null {
+// rises from its lower bound to maxD1 (12 in the first pass; a later
+// pass may ask for depth 13 only, to reach G1 states whose shortest
+// phase-1 path is longer than 12 — the optimal solution's first G1
+// state can sit there, and the depth-12 search never sees it). The
+// search stops early once a solution of `targetLen` moves or fewer is
+// in hand. `initMoves`/`initLen` seed the best solution from an earlier
+// pass, so a later pass only replaces it with something shorter.
+// `lastNodes` reports how many nodes this call spent, for budgeting.
+let lastNodes = 0;
+function solveCube(cp0: number[], co0: number[], ep0: number[], eo0: number[], budget: number, targetLen: number, minD1: number, maxD1: number, initMoves: number[] | null, initLen: number): number[] | null {
   for (let i = 0; i < 8; i++) { SCR_CP[i] = cp0[i]; SCR_CO[i] = co0[i]; }
   for (let i = 0; i < 12; i++) { SCR_EP[i] = ep0[i]; SCR_EO[i] = eo0[i]; }
   const twist = twistOf(co0);
@@ -616,20 +643,22 @@ function solveCube(cp0: number[], co0: number[], ep0: number[], eo0: number[], b
     const ud = [ep0[0], ep0[1], ep0[2], ep0[3], ep0[4], ep0[5], ep0[6], ep0[7]];
     const ep = permOf(ud, 8);
     const sp = permOf([ep0[8] - 8, ep0[9] - 8, ep0[10] - 8, ep0[11] - 8], 4);
-    if (cp === 0 && ep === 0 && sp === 0) return [];
+    if (cp === 0 && ep === 0 && sp === 0) { lastNodes = 0; return []; }
   }
   const lb = Math.max(tsPrune[twist * 495 + slice], fsPrune[flip * 495 + slice], tfPrune[twist * 2048 + flip]);
   solveTarget = targetLen;
   nodeLimit = budget;
   nodes = 0;
   aborted = false;
-  bestMoves = null;
-  bestLen = 23;
-  for (let d1 = lb; d1 <= 12; d1++) {
+  bestMoves = initMoves;
+  bestLen = initLen;
+  lastNodes = 0;
+  for (let d1 = Math.max(lb, minD1); d1 <= maxD1; d1++) {
     if (bestLen <= d1 || bestLen <= targetLen) break;
     dfs1(twist, flip, slice, 0, d1, -1);
     if (aborted) break;
   }
+  lastNodes = nodes;
   return bestMoves;
 }
 
@@ -644,12 +673,12 @@ function writeSolution(id: string, moves: number[] | null): void {
   writeFileSync(join(OUTPUT_DIR, id, 'solution.txt'), text);
 }
 
-function solveOne(id: string, budget: number, targetLen: number): number[] | null {
+function solveOne(id: string, budget: number, targetLen: number, minD1: number, maxD1: number, initMoves: number[] | null, initLen: number): number[] | null {
   try {
     const text = readFileSync(join(INPUT_DIR, id, 'cube.txt'), 'utf8').trim();
     const cube = fromFacelets(text);
     if (cube === null) return null;
-    return solveCube(cube.cp, cube.co, cube.ep, cube.eo, budget, targetLen);
+    return solveCube(cube.cp, cube.co, cube.ep, cube.eo, budget, targetLen, minD1, maxD1, initMoves, initLen);
   } catch {
     return null;
   }
@@ -659,18 +688,44 @@ buildMoveTables();
 buildPruneTables();
 
 const ids = readdirSync(INPUT_DIR).sort();
+const results = new Map<string, number[]>();
 const pending: string[] = [];
 for (const id of ids) {
-  const moves = solveOne(id, 8000000, 19);
+  const moves = solveOne(id, 15000000, 18, 0, 12, null, 23);
   if (moves === null) {
     pending.push(id);
   } else {
     writeSolution(id, moves);
+    results.set(id, moves);
   }
 }
 // Second pass, larger budget, for any cube the first pass could not
 // finish. Still a fixed count, so the run stays deterministic.
 for (const id of pending) {
-  const moves = solveOne(id, 20000000, 18);
+  const moves = solveOne(id, 30000000, 17, 0, 12, null, 23);
   writeSolution(id, moves);
+  if (moves !== null) results.set(id, moves);
+}
+// Third pass: phase-1 depth 13, for the worst cubes only. A depth-12
+// search never sees a G1 state whose shortest phase-1 path is 13 moves,
+// yet the optimal solution's first G1 state can sit exactly there, so
+// the worst cubes (21 moves after pass 1) gain a move from this pass.
+// Depth 13 costs ~60M nodes a cube, so the pass is capped by a global
+// node budget (120M) and a per-cube cap (70M), worst cubes first; once
+// the budget is spent the pass stops, and any cube it did not reach
+// keeps its pass-1 solution. All budgets are node counts, so the run
+// stays deterministic.
+let d13Budget = 120000000;
+const worst = [...results.entries()]
+  .filter(([, m]) => m.length >= 20)
+  .sort((a, b) => b[1].length - a[1].length || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+for (const [id, cur] of worst) {
+  if (d13Budget < 20000000) break;
+  const cap = Math.min(70000000, d13Budget);
+  const moves = solveOne(id, cap, 18, 13, 13, cur, cur.length);
+  d13Budget -= lastNodes;
+  if (moves !== null && moves.length < cur.length) {
+    writeSolution(id, moves);
+    results.set(id, moves);
+  }
 }
